@@ -135,6 +135,10 @@ tags: ["项目", "EdgeOne Pages", "边缘计算"]
     color: #14532d;
   }
 
+  .bit .k:not(:first-child) {
+    margin-top: 0.75rem;
+  }
+
   .bit p + p,
   .bit p + ul,
   .bit ul + p,
@@ -895,19 +899,245 @@ vercel deploy --prebuilt
     <h4>HTTP 请求处理、流与协议细节</h4>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 1</span><p>在 Node.js 中，IncomingMessage 是一个可读流（Readable），只能消费一次。在转发请求或适配框架（如 POST JSON / 表单 / 文件上传）时，如何避免请求体被提前读完或卡死？透传时如何处理 Content-Length 与 Transfer-Encoding: chunked？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 登录正文只能读一次</p>
+        <p>浏览器提交登录，正文就是这 48 个字节，发出去之后浏览器这边就结束了。</p>
+        <pre class="tree">await fetch("/api/login", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: '{"email":"a@shop.com","password":"secret"}'
+})</pre>
+        <p>请求先到平台入口。浏览器连的就是这里。入口不调用 <code>text()</code>、<code>json()</code>，也不自己拼字符串。它连上函数进程，把头上的 <code>Content-Length: 48</code> 原样带上，再用 <code>pipe</code> 把浏览器这根流接到函数那根连接上。字节还是原来那 48 个。</p>
+        <pre class="tree">function platformEntry(clientReq, clientRes) {
+  const toFunction = http.request({
+    hostname: "127.0.0.1",
+    port: 3001,
+    method: clientReq.method,
+    path: clientReq.url,
+    headers: {
+      "content-type": clientReq.headers["content-type"],
+      "content-length": clientReq.headers["content-length"]
+    }
+  }, (fromFunction) => fromFunction.pipe(clientRes))
+  clientReq.pipe(toFunction)
+}</pre>
+        <p><code>http.request</code> 是 Node 自带的发请求方法。调用它会向 <code>127.0.0.1:3001</code> 再开一条 HTTP 连接，返回值 <code>toFunction</code> 就是这条连接的请求流。浏览器连的是平台入口。<code>clientReq</code> 是入口上的 IncomingMessage，到 <code>pipe</code> 之前还没人读过。<code>clientReq.pipe(toFunction)</code> 把那 48 个字节写进这条新连接，函数才收得到。</p>
+        <p>函数进程里，框架先把这个 IncomingMessage 包成 <code>request</code>，再调用你写的 <code>POST</code>。包的这一层也不读正文。读正文的是 <code>POST</code>，而且只读一次。要做签名校验就留下 <code>raw</code>，再 <code>JSON.parse</code>，不要读完又调用 <code>request.json()</code>。</p>
+        <pre class="tree">export async function POST(request) {
+  const raw = await request.text()
+  const user = JSON.parse(raw)
+  return Response.json({ ok: true })
+}</pre>
+        <p><code>raw</code> 等于 <code>{"email":"a@shop.com","password":"secret"}</code>。平台入口如果在 <code>pipe</code> 之前先把正文读掉，这根流就已经空了，函数里的 <code>raw</code> 就是空字符串。</p>
+        <p>请求体上限开到更大之后，前面的 Routing Middleware 只看请求头，不碰这段正文，避免被读掉两遍。</p>
+      </div>
+      <div class="bit">
+        <p class="k">2. 没人读，上传就会堵住；太大就直接拒绝</p>
+        <p>用户上传一张图，浏览器还在往这根水管里灌字节。谁都不读，水管满了，浏览器就一直转圈。平台入口自己不调用 <code>request.text()</code>，用 <code>pipe</code> 把字节写进 <code>toFunction</code>。<code>toFunction</code> 就是上面 <code>http.request</code> 的返回值。</p>
+        <pre class="tree">clientReq.pipe(toFunction)</pre>
+        <p>默认超过 4.5 MB，平台不把正文交给函数，直接返回 413，错误码 <code>FUNCTION_PAYLOAD_TOO_LARGE</code>。头上的 <code>Content-Length</code> 已经写着 10 MB 时，看头就拒绝，不必等用户传完。Node、Python、Bun 可以设 <code>VERCEL_SUPPORT_LARGE_REQUEST_BODY=1</code>，上限到 20 MiB，同时函数内存要 4 GB。再大的文件不进函数，浏览器直接传到 Vercel Blob。</p>
+      </div>
+      <div class="bit">
+        <p class="k">3. 告诉对方一共多少字节，还是边收边转</p>
+        <p>浏览器带了 <code>Content-Length: 48</code>，透传时把这个数字写到下一跳的请求头上，正文仍用 <code>pipe</code> 把那 48 个字节写完。<code>pipe</code> 会在浏览器这根流结束时自己调用 <code>end()</code>。对方按头上的 48 字节收满就结束。这时不要再写 <code>Transfer-Encoding: chunked</code>。两个都写，对方按 48 字节去等，实际却按一块一块结束，连接会停在那里。</p>
+        <p><code>toFunction</code> 的类型是 <code>http.ClientRequest</code>。这个类本身就是一条可写流，所以同一个对象上既有 <code>setHeader</code>，也能 <code>pipe</code>、<code>write</code>。<code>setHeader</code> 改的是还没发出去的请求头，要写在第一块正文之前。第一块正文写出之后，头已经跟着发出去了。</p>
+        <pre class="tree">toFunction.setHeader("content-length", clientReq.headers["content-length"])
+clientReq.pipe(toFunction)</pre>
+        <p>浏览器没带 <code>Content-Length</code>，下一跳也不写这个头。正文一样要写到浏览器这根流结束，结束时调用 <code>toFunction.end()</code>。下面两行就是 <code>pipe</code> 拆开后的样子。Node 不知道总长度，会改用 <code>Transfer-Encoding: chunked</code>，<code>end()</code> 就是结束标记。</p>
+        <pre class="tree">clientReq.on("data", (chunk) => toFunction.write(chunk))
+clientReq.on("end", () => toFunction.end())</pre>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 2</span><p>使用 Node Stream 或 Web ReadableStream 做流式输出时，如果下游消费慢或上游生成快，如何处理背压（Backpressure）与内存水位？在中间层做转发时，哪些 Node API 或中间件会无意中把流缓冲成整块？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 浏览器读得慢，就先别生产下一块</p>
+        <p>对话接口把模型的字一块块推给浏览器。模型一秒钟能吐很多字，弱网的浏览器读得很慢。你在 <code>start</code> 里按生成速度不停 <code>enqueue</code>，读不走的块就堆在函数内存里。</p>
+        <p>Web <code>ReadableStream</code> 的水位是 <code>controller.desiredSize</code>。大于 0，队列还没到 <code>highWaterMark</code>，可以再放。到了 0 或变成负数，队列已经满了。普通流默认按块计数，水位是 1 块。Vercel 的写法是用 <code>pull</code>：运行时只在还有空位时才调用它，所以不用自己判断水位。浏览器没来读，<code>iterator.next()</code> 就停在原地，模型这边不再往下取。</p>
+        <pre class="tree">function tokensToStream(tokens) {
+  return new ReadableStream({
+    async pull(controller) {
+      const { value, done } = await tokens.next()
+      if (done) controller.close()
+      else controller.enqueue(value)
+    },
+  })
+}
+return new Response(tokensToStream(modelTokens), {
+  headers: { "Content-Type": "text/event-stream" },
+})</pre>
+      </div>
+      <div class="bit">
+        <p class="k">2. Node 转发时，write 返回 false 就停</p>
+        <p>自己用 <code>res.write</code> 往外写时，Node 的可写流也有一条 <code>highWaterMark</code>。缓冲里的字节到了这条线，<code>write</code> 返回 <code>false</code>。这时停住上游，等 <code>drain</code> 再写下一块。不看返回值继续写，这条线只是提醒，多出来的块仍堆在内存里。</p>
+        <pre class="tree">import { once } from "node:events"
+for await (const chunk of modelStream) {
+  if (!res.write(chunk)) await once(res, "drain")
+}
+res.end()</pre>
+        <p><code>pipeline</code> 会自己做这件事：下游写满就暂停上游，<code>drain</code> 之后再继续。模型响应已经是一条 Web 流时，先转成 Node 流再接上。</p>
+        <pre class="tree">import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
+await pipeline(Readable.fromWeb(modelRes.body), res)</pre>
+        <p>只监听 <code>data</code> 再 <code>write</code>，等于把上游开成一直流，返回值也不看。模型多快，内存就多快地涨。</p>
+        <pre class="tree">modelStream.on("data", (chunk) => res.write(chunk))</pre>
+      </div>
+      <div class="bit">
+        <p class="k">3. 这些写法会把流收成一整块</p>
+        <p>转发时把模型的流原样放进响应，平台按块往下送，背压一路传到模型。</p>
+        <pre class="tree">return new Response(modelRes.body)</pre>
+        <p>下面几种会先收完整段再发出去。聊天时页面就会空一段时间，然后整段一起出现，函数内存里一直放着全文字。</p>
+        <ul class="with-tree">
+          <li>
+            把每块推进数组，结束时再拼起来。等价的还有 <code>text()</code>、<code>arrayBuffer()</code>、<code>json()</code>、<code>Buffer.concat</code>。
+            <pre class="tree">const chunks = []
+modelStream.on("data", (chunk) => chunks.push(chunk))
+modelStream.on("end", () => res.end(Buffer.concat(chunks)))</pre>
+          </li>
+          <li>
+            先算 <code>Content-Length</code>。长度要等流结束才知道，一算就等于攒完。
+          </li>
+          <li>
+            压缩中间件要先攒一小窗再压。<code>text/event-stream</code> 配上 <code>Cache-Control: no-cache, no-transform</code>，就是不让它改这段 body。
+          </li>
+          <li>
+            Vercel 上 <code>pages/api</code> 的响应会等到 <code>res.end()</code> 才整段发出。流式输出写在 App Router 的 <code>app/api/.../route.ts</code>，返回 <code>Response</code> 的流。
+          </li>
+        </ul>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 3</span><p>当 Node 服务或框架运行在反代/边缘网关后方时，为什么会出现重定向 Location 变成 http://localhost:3000/... 或协议变成 http？Node 应用层和适配器应如何依赖并校验 Host、X-Forwarded-Host、X-Forwarded-Proto 等头信息，同时防范 Host Header 注入风险？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 跳转用了函数进程自己的地址</p>
+        <p>用户在 <code>https://shop.com</code> 登录成功，代码写的是 <code>redirect("/")</code>。框架要给浏览器一个绝对地址。函数进程实际听在 <code>127.0.0.1:3000</code>。平台入口连函数时如果把这个内部地址当成请求地址，框架拼出来的就是它。</p>
+        <pre class="tree">Location: http://127.0.0.1:3000/</pre>
+        <p>边缘到函数这段连接是普通 HTTP。入口没有另写协议时，框架看见的协议就是这段内部连接的 <code>http</code>，生产域名也会变成 <code>http://shop.com/</code>。本地 <code>next dev</code> 看不出来，浏览器本来就开在 localhost。构建可以是绿的，这是运行时交进去的地址错了。</p>
+      </div>
+      <div class="bit">
+        <p class="k">2. 用边缘看到的域名和协议交给函数</p>
+        <p>Vercel 交给函数时，<code>host</code> 和 <code>x-forwarded-host</code> 都是浏览器这次访问的域名，两者相同。自定义域名就是 <code>shop.com</code>，不是部署的内部地址。生产环境 <code>x-forwarded-proto</code> 是 <code>https</code>，本地开发是 <code>http</code>。</p>
+        <pre class="tree">host: shop.com
+x-forwarded-host: shop.com
+x-forwarded-proto: https</pre>
+        <p>平台入口连 <code>127.0.0.1</code> 时，请求头仍写浏览器这次的域名和协议，不写成函数的监听地址。路径和查询串保持原样。</p>
+        <pre class="tree">toFunction.setHeader("host", clientReq.headers.host)
+toFunction.setHeader("x-forwarded-host", clientReq.headers.host)
+toFunction.setHeader("x-forwarded-proto", "https")</pre>
+        <p>函数用这两个头拼跳转。<code>https</code> 这一行是生产；本地开发写成 <code>http</code>。</p>
+        <pre class="tree">const host = request.headers.get("x-forwarded-host")
+const proto = request.headers.get("x-forwarded-proto")
+return Response.redirect(proto + "://" + host + "/")</pre>
+        <p>Next.js 部署在 Vercel 上时，用这份 Host 填 middleware 的 <code>request.url</code> 和 <code>request.nextUrl</code>。自己托管时，Next 不用 Host 来填 <code>request.url</code>，因为这个头可以被伪造。要在自己的反代后面拼绝对地址，就直接读 <code>x-forwarded-host</code> 和 <code>x-forwarded-proto</code>。</p>
+      </div>
+      <div class="bit">
+        <p class="k">3. 拼链接用平台写下的域名</p>
+        <p>部署在 Vercel 上，浏览器的请求都先到平台。函数的 <code>127.0.0.1:3000</code> 只是平台内部的下一跳，外面打不到这个端口。浏览器这次打开的是 <code>shop.com</code>，平台交给函数的 <code>host</code> 和 <code>x-forwarded-host</code> 都写成这个域名，两个值相同。函数看到的就是这次访问的域名，再核对它是不是允许写进邮件的域名。</p>
+        <p>用户点「忘记密码」。函数发邮件时，链接里的域名读平台写下的 <code>host</code>。三步都是 <code>shop.com</code>。</p>
+        <pre class="tree">1. 浏览器发给平台：
+POST https://shop.com/forgot
+Host: shop.com
+
+2. 平台再发给函数。连接地址是 127.0.0.1:3000，头仍写 shop.com：
+POST http://127.0.0.1:3000/forgot
+host: shop.com
+x-forwarded-host: shop.com
+x-forwarded-proto: https
+
+3. 函数拼出链接，发出邮件：
+https://shop.com/reset?token=abc
+
+4. 用户点开邮件，浏览器再发给平台：
+GET https://shop.com/reset?token=abc
+Host: shop.com
+
+5. 平台再交给函数，头仍是 shop.com 和 https。函数核对 token，页面打开在 shop.com。</pre>
+        <p>函数如果改用连接地址 <code>127.0.0.1:3000</code> 来拼，邮件就变成 <code>https://127.0.0.1:3000/reset?token=abc</code>。这个地址只存在于平台到函数的那一跳。拼链接用平台写下的 <code>shop.com</code> 和 <code>https</code>。</p>
+        <p>预览部署同样先到平台，平台写下的域名是 <code>shop-git-feature.vercel.app</code>。重置密码的邮件只接受正式域名 <code>shop.com</code>。预览链接要另做允许时，才接受 <code>shop-</code> 开头、并且以 <code>-our-team.vercel.app</code> 结尾的域名。</p>
+        <pre class="tree">const allowed = host === "shop.com"
+  || (host.startsWith("shop-") &amp;&amp; host.endsWith("-our-team.vercel.app"))</pre>
+        <p>坐在 <code>shop.com</code> 前的店员不改 <code>Host</code>，也没有人去碰他的电脑。另一个人在自己的电脑上发请求。自己托管、反代又把对方写的 <code>Host</code> 原样交给函数时，才会走到下面这条。他不改你的代码。浏览器里的页面改不了 <code>Host</code>。他用自己的工具直接发请求，自己写 <code>Host: evil.com</code>。忘记密码这个接口本来就不用登录。他知道邮箱是 <code>a@shop.com</code>，函数仍用你写的拼接，邮件进了店员的邮箱，链接却是 <code>evil.com</code>。店员一点，<code>token=abc</code> 出现在 <code>evil.com</code> 的地址里。他的网站记下这个令牌，再自己打开 <code>https://shop.com/reset?token=abc</code>，把店员的密码改掉。</p>
+        <pre class="tree">1. 这个人发给反代：
+POST /forgot
+Host: evil.com
+email=a@shop.com
+
+2. 反代原样交给函数：
+host: evil.com
+
+3. 函数发出的邮件，收件人是 a@shop.com：
+https://evil.com/reset?token=abc
+
+4. 店员点开，浏览器打开 evil.com，token 在地址里
+5. 他用这个 token 打开 shop.com/reset，改掉店员的密码</pre>
+        <p>部署在 Vercel 上，第 2 步按这次真正打开的域名写成 <code>shop.com</code>，对方写的 <code>evil.com</code> 到不了函数。预览部署会写成预览域名，所以邮件链接仍只接受 <code>shop.com</code>。Express 自己跑在反代后面时，<code>trust proxy</code> 设成 <code>1</code>，只采用紧挨着的这一层写下的协议和主机。</p>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 4</span><p>多值响应头（如多个 Set-Cookie）、大小写不敏感的 Header 合并、以及针对静态资源、HTML、SSR 和 SSE 接口设置不同的 Cache-Control 响应头，在 Node 应用层有哪些常见坑点？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 两次 setHeader 会盖住第一条 Set-Cookie</p>
+        <p>登录要写两块饼干，访问令牌和刷新令牌各一条 <code>Set-Cookie</code>。Node 里同名头再 <code>setHeader</code> 一次，后一次换成新值，浏览器只剩刷新令牌。</p>
+        <pre class="tree">res.setHeader("Set-Cookie", "access=aaa; HttpOnly")
+res.setHeader("Set-Cookie", "refresh=bbb; HttpOnly")</pre>
+        <p>两条都要留，用 <code>appendHeader</code>，或一次传入数组。日期里的逗号留在各自那一行里。</p>
+        <pre class="tree">res.appendHeader("set-cookie", "access=aaa; HttpOnly; Expires=Wed, 08 Dec 2027 08:00:00 GMT")
+res.appendHeader("set-cookie", "refresh=bbb; HttpOnly; Expires=Wed, 08 Dec 2027 08:00:00 GMT")</pre>
+        <p>适配器把函数的响应交回平台时，<code>headers.get("set-cookie")</code> 会用逗号折成一条。<code>Expires</code> 的日期里本身有逗号，折完浏览器认不出两块饼干。用 <code>getSetCookie()</code>，每条单独 append。</p>
+        <pre class="tree">for (const cookie of response.headers.getSetCookie()) {
+  edgeHeaders.append("set-cookie", cookie)
+}</pre>
+      </div>
+      <div class="bit">
+        <p class="k">2. 头的名称不分大小写</p>
+        <p><code>Cache-Control</code> 和 <code>cache-control</code> 是同一个头。函数按单词首字母大写写一次 <code>no-store</code>。函数自己用 <code>getHeader</code> 读，大小写都能读到。</p>
+        <pre class="tree">res.setHeader("Cache-Control", "no-store")
+res.getHeader("Cache-Control")</pre>
+        <p>平台拿到的 <code>headers</code> 是普通对象，Node 把键收成全小写。用 <code>Cache-Control</code> 去取是空的。平台以为函数没写这个头，就补上没写时的默认值 <code>public, max-age=0, must-revalidate</code>。这份和 <code>no-store</code> 不一样，浏览器按默认值处理这段对话。</p>
+        <pre class="tree">fromFunction.headers["Cache-Control"]
+fromFunction.headers["cache-control"]</pre>
+      </div>
+      <div class="bit">
+        <p class="k">3. 四类响应各写各的 Cache-Control</p>
+        <p>坑是一条中间件给所有响应写上同一条缓存头，而且用的是静态文件那条一年缓存。</p>
+        <pre class="tree">Cache-Control: public, max-age=31536000, immutable</pre>
+        <p>首页 <code>index.html</code> 被浏览器存一年。第二天上了新页面，用户打开商店还是昨天那一页，里面要的脚本还是 <code>app.aaa.js</code>。对话接口 <code>/api/chat</code> 也被存住，下次打开直接拿出上次生成完的整段字。压缩还会把小块攒住，字要等整段结束才出现。</p>
+        <p>四类响应各写各的，不要写在总中间件里。</p>
+        <ul class="with-tree">
+          <li>
+            带哈希的脚本、样式。文件名变了内容一定变，可以存一年。放在 <code>/_next/static/immutable/</code> 或 <code>/_vercel/immutable/</code>，Vercel 自己写这条。
+            <pre class="tree">Cache-Control: public, max-age=31536000, immutable</pre>
+          </li>
+          <li>
+            <code>index.html</code> 不存。浏览器下次打开要再向服务器要，拿到的才是现在这一页。
+            <pre class="tree">Cache-Control: public, max-age=0, must-revalidate</pre>
+          </li>
+          <li>
+            所有人相同的 SSR 页面，CDN 可以存一天，浏览器不能存。函数写 <code>s-maxage=86400</code>。Vercel 发给浏览器前拿掉这一段，浏览器实际收到 <code>public, max-age=0, must-revalidate</code>。
+            <pre class="tree">Cache-Control: max-age=0, s-maxage=86400</pre>
+          </li>
+          <li>
+            对话这种边到边出的接口不存，也不让中间层压缩。压缩会把小块攒住。
+            <pre class="tree">Cache-Control: no-cache, no-store, no-transform</pre>
+          </li>
+        </ul>
+      </div>
+    </div>
+  </div>
 </div>
   </div>
 
@@ -915,19 +1145,178 @@ vercel deploy --prebuilt
     <h4>Node.js CLI 工具链与本地开发</h4>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 5</span><p>CLI 在本地扫描构建产物并上传到服务端时，如何做文件哈希计算与增量 diff（只传变更文件）？面对成百上千个小文件，如何用并发池限制同时上传的请求数，避免打爆本地文件描述符（EMFILE）或网络 socket？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 按文件字节算 SHA1</p>
+        <p>坑是按路径或修改时间判断变没变。文件改了名、或者内容没变只是又拷了一份，会被当成新文件再传一遍。每次把全部产物都传上去，没变的 <code>app.aaa.js</code> 也占上传时间。</p>
+        <p>CLI 读出文件字节，用 SHA1 算摘要。字节一样，摘要就一样，只留一份内容，路径记在这个摘要下面。</p>
+        <pre class="tree">createHash("sha1").update(fileBytes).digest("hex")
+a1b2c3 → static/app.aaa.js</pre>
+      </div>
+      <div class="bit">
+        <p class="k">2. 先问平台缺哪些，只传缺的</p>
+        <p>本地先把「摘要 → 路径」交给平台创建部署。平台已经有的摘要不用再传。响应里 <code>missing_files</code> 只列出缺少的摘要。这次只有新的 <code>app.bbb.js</code>，<code>app.aaa.js</code> 不传。</p>
+        <pre class="tree">{ "code": "missing_files", "missing": ["b2c3d4"] }</pre>
+        <p>CLI 只把这些摘要对应的字节发到 <code>/v2/files</code>。请求头 <code>x-now-digest</code> 就是这个 SHA1，<code>x-now-size</code> 是字节数。缺的传完，再继续创建部署。传到一半失败，这次部署不会就绪。</p>
+        <pre class="tree">POST /v2/files
+x-now-digest: b2c3d4
+x-now-size: 1024
+Content-Type: application/octet-stream</pre>
+      </div>
+      <div class="bit">
+        <p class="k">3. 同时最多传 50 个</p>
+        <p>缺的仍可能有几百个小文件。一次把它们全部打开，每个文件占一个文件描述符，再加一条 socket。描述符用尽就是 <code>EMFILE</code>，连接也会被打满。</p>
+        <p>CLI 用一个容量 50 的信号量。上传前先取一个名额，传完再还。同时进行的上传不超过 50，所以最多大约 50 条 socket，不是一条 socket 传完全部。连接使用 <code>keepAlive</code>，某一条传完后可以接着发下一个文件，少做一次新建连接。这个上限原先是 700，改成 50 以后连接少了，上传时间没有变长。服务端错误会重试，请求本身有问题（4xx）不重试。</p>
+        <p>文件传成功以后，平台按摘要记下这份字节。下次部署的 <code>missing_files</code> 里没有它，就不用再传。这是摘要去重，和这 50 个名额是两件事。这次没传到、平台还没记下的，下次仍要传。</p>
+        <pre class="tree">const semaphore = new Sema(50)
+await semaphore.acquire()
+try {
+  await postFile(sha, bytes)
+} finally {
+  semaphore.release()
+}</pre>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 6</span><p>网络抖动导致部分文件上传失败时，CLI 如何设计指数退避重试与断点续传/幂等上传？全部文件上传完成后，如何调用发布接口实现“全量就绪后再切换生效版本”，避免半成品上线？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 断了就整份重传，按摘要认同一份</p>
+        <p>坑是连接在 <code>app.bbb.js</code> 传到一半时断了，如果从中间那个字节接着写，平台会拼出半截文件。下次部署再传一次，又会变成两份不一样的内容。</p>
+        <p>CLI 重试时把已上传字节数归零，重新打开这份文件，从头再发一整份。请求头仍是同一个 <code>x-now-digest</code>。平台按这个摘要存字节，多传一次还是这一份，不会变成另一个文件。大文件每次重试都重新从磁盘读，不从上一次断开的位置继续。</p>
+        <pre class="tree">uploadProgress.bytesUploaded = 0
+POST /v2/files
+x-now-digest: b2c3d4
+x-now-size: 1024</pre>
+      </div>
+      <div class="bit">
+        <p class="k">2. 网络抖动按倍数多等一会再试</p>
+        <p>马上重试，抖动还在，几百个文件会一起失败。CLI 对这一份最多再试 5 次。每次等待按 6 倍变长，最短 10 毫秒。5xx 和网络中断会重试。4xx 是请求本身有问题，不再试，并停下其余还在传的文件。</p>
+        <pre class="tree">retry(uploadOne, { retries: 5, factor: 6, minTimeout: 10 })</pre>
+      </div>
+      <div class="bit">
+        <p class="k">3. 全部传完才切换线上版本</p>
+        <p>缺文件也去切生产域名，用户会打开一个脚本不全的商店。有一份最终失败，这次不会进入发布。生产域名仍指向上一份已经成功的部署。</p>
+        <p>缺少的文件全部返回 200 之后，CLI 才发出 <code>all-files-uploaded</code>，然后第二次调用创建部署。事件到 <code>alias-assigned</code>，这个版本才生效，域名才切过来。</p>
+        <pre class="tree">全部 200
+all-files-uploaded
+再次 deploy
+alias-assigned</pre>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 7</span><p>CLI 启动本地开发服务时，如何读取适配器生成的路由表与构建产物，在本地 Node 进程中模拟静态资源兜底、动态函数调用以及 Preview/Production 环境变量隔离？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 不读上一次构建的 config.json</p>
+        <p>磁盘上的 <code>.vercel/output/config.json</code> 是 <code>vercel build</code> 写下来的。昨天构建过，这份文件还在。<code>vercel dev</code> 不删它，也不打开它。</p>
+        <p>坑是拿这份旧文件来分发。今天改了 <code>vercel.json</code> 里的跳转，本地仍按昨天的表走。<code>/api/login</code> 被当成文件来找，找不到就是 404。<code>/old</code> 在线上会 301，本地仍去找这个文件。</p>
+        <p><code>vercel dev</code> 读当前的 <code>vercel.json</code>，在内存里收成 <code>routes</code>。保存这个文件后，监视器把内存里的旧表作废，再读一遍。下一次请求用新表。<code>vercel dev</code> 自己听在 3000。浏览器只连这个端口，不连后面的进程。它按这张表看这次 URL 该谁处理。</p>
+        <pre class="tree">浏览器打开 http://localhost:3000/old
+vercel dev 返回 301 和 Location，浏览器再请求新地址
+浏览器打开 http://localhost:3000/app.aaa.js
+磁盘上有这个文件，vercel dev 直接把字节返回
+浏览器打开 http://localhost:3000/api/login
+vercel dev 转给本机的函数进程
+浏览器打开 http://localhost:3000/about
+前面三项都不是，vercel dev 再转给 next dev 的内部端口</pre>
+        <p>这个内部端口上的进程是项目的开发命令，由 <code>vercel dev</code> 另开。Next.js 就是 <code>next dev</code>。Astro 项目也是这样：Astro 的服务端渲染听在另一个端口，浏览器仍然只连 3000，<code>vercel dev</code> 把 <code>/about</code> 转过去，再把页面字节送回。<code>api/</code> 里的函数不在这个 Astro 进程里，而是另一个本机函数进程。</p>
+      </div>
+      <div class="bit">
+        <p class="k">2. 函数在本机另一个进程里执行</p>
+        <p>浏览器还是只连 3000，收到的是函数算完的结果，例如 <code>{"ok":true}</code>。登录代码不在 3000 这个进程里跑。</p>
+        <p><code>vercel dev</code> 为 <code>api/login</code> 另开一个进程，听在 <code>127.0.0.1</code> 的临时端口，入口由 <code>VERCEL_DEV_ENTRYPOINT</code> 指定。3000 匹配到 <code>/api/login</code> 后，把请求转给这个进程。它执行登录，再把 JSON 交回 3000，3000 送回浏览器。</p>
+        <pre class="tree">浏览器 → 127.0.0.1:3000/api/login
+3000 转给 127.0.0.1:临时端口
+函数进程执行 login，返回 {"ok":true}
+3000 把这个 JSON 送回浏览器</pre>
+        <p>如果没有这个进程，只把 <code>api/login.js</code> 当成磁盘上的文件发出去，浏览器收到的就是源码文本，登录不会执行。</p>
+      </div>
+      <div class="bit">
+        <p class="k">3. 本地进程只用 Development</p>
+        <p>项目里配的是同一个名字，在 Vercel 上给 Development、Preview、Production 各存一份值。函数代码只读 <code>process.env.DATABASE_URL</code>，不自己挑选。哪次运行用哪一份，由这次怎么启动决定：<code>vercel dev</code> 用 Development，预览部署用 Preview，生产部署用 Production。</p>
+        <p>坑是你在本机点登录，函数却连上了 Production 那条连接串。调试时写入的测试账号，进了线上真实的库。</p>
+        <pre class="tree">Production 的 DATABASE_URL → 线上商店库
+本机登录写入测试账号
+线上库里出现这个测试账号</pre>
+        <p><code>vercel dev</code> 不用这两套。项目里有 <code>.env</code>，函数就用这份。没有，才用云端拉下来的 Development。<code>vercel dev --local</code> 不连平台，只用本机已有的环境。进程里写上 <code>VERCEL_ENV=development</code>。数据库连接串只放进函数进程，不放进浏览器。</p>
+        <pre class="tree">本机登录
+函数读 Development 的 DATABASE_URL
+写入本地调试库</pre>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 8</span><p>在 macOS / Linux / Windows 下处理路径分隔符（path.posix vs path.win32）、子进程执行（child_process.spawn / execFile 的信号透传与退出码处理）、本地凭证存储（Token/登录态）以及终端进度/错误输出，有哪些实践要点？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 本机路径和交给平台的路径分开</p>
+        <p>商店项目在 Windows 上。磁盘上的脚本是 <code>C:\shop\static\app.aaa.js</code>。CLI 要打开这个文件，用的是这条本机路径。</p>
+        <p>交给平台的是另一条字符串：<code>static/app.aaa.js</code>。平台按这个名字存文件。浏览器打开 <code>https://shop.com/static/app.aaa.js</code>，路由也按这个名字找。</p>
+        <p>坑是上传名也用了 <code>path.join</code>。它跟着当前系统，Windows 上会写成反斜杠，上传名变成 <code>static\app.aaa.js</code>。文件传上去了，名字里带着反斜杠。浏览器要的是斜杠那条，对不上，脚本 404。</p>
+        <pre class="tree">磁盘：C:\shop\static\app.aaa.js
+误传的名字：static\app.aaa.js
+浏览器要：/static/app.aaa.js
+线上 404</pre>
+        <p class="k">解决方案</p>
+        <p>读磁盘继续用 <code>path.join</code>。交给平台的文件名和路由用 <code>path.posix.join</code>，在 Windows 上也是斜杠。Next 的路由就是这样拼的。<code>path.win32.join</code> 拼出来的是 Windows 磁盘路径，用来打开本机文件。</p>
+        <pre class="tree">path.join(cwd, "static", "app.aaa.js")
+→ C:\shop\static\app.aaa.js
+path.posix.join("static", "app.aaa.js")
+→ static/app.aaa.js</pre>
+        <p>环境变量 <code>PATH</code> 是第三条。它让子进程找到 <code>node_modules/.bin</code> 里的命令。macOS 和 Linux 用冒号隔开目录，Windows 用分号，对应 <code>path.delimiter</code>。写死冒号时，Windows 把整段当成一个目录，子进程找不到 <code>next</code>。</p>
+        <pre class="tree">macOS：/usr/bin:/shop/node_modules/.bin
+Windows：C:\nodejs;C:\shop\node_modules\.bin
+nodeBinPaths.join(path.delimiter)</pre>
+      </div>
+      <div class="bit">
+        <p class="k">2. 子进程退出码要传回来，停的时候整棵杀掉</p>
+        <p>这里的开发命令是 <code>vercel dev</code> 另外拉起的子进程，Next 项目就是 <code>next dev</code>。它听在内部端口上，3000 把 <code>/about</code> 转给它。</p>
+        <p>坑是这个子进程已经退出：编译失败、进程崩溃，或者自己结束了。浏览器打开 <code>http://localhost:3000</code> 还能连上，因为 <code>vercel dev</code> 还在。页面已经没有进程可以代理。反过来，按 Ctrl+C 只杀掉 CLI 时，<code>next dev</code> 还占着端口。Windows 上直接执行没有扩展名的 npm 脚本，会报 <code>ENOENT</code>。</p>
+        <p class="k">解决方案</p>
+        <p>项目里的开发命令是一串文本，例如 <code>next dev</code>。<code>cmd.exe</code> 是 Windows 的命令解释器，<code>/C</code> 表示执行后面这串文本，执行完解释器自己退出。<code>sh</code> 是 macOS 和 Linux 的 shell，<code>-c</code> 同样表示执行后面这串文本。Windows 上 npm 在 <code>node_modules/.bin</code> 里放的是 <code>next.cmd</code>，这是一段命令脚本，里面再去启动真正的 Next 程序。<code>cmd.exe /C</code> 能按终端里输入 <code>next dev</code> 的方式找到这个脚本。</p>
+        <p><code>vercel dev</code> 给这个子进程一个内部端口，比如 3001，自己仍听 3000。键盘输入直接进 <code>next dev</code>。它打印出来的字先回到 CLI，行里的 3001 换成 3000，再写到终端。错误输出原样写到终端的标准错误。</p>
+        <pre class="tree">next dev 打印：Local: http://localhost:3001
+终端看到：Local: http://localhost:3000
+浏览器打开 3000</pre>
+        <p><code>vercel dev</code> 先听上 3000，再启动 <code>next dev</code> 的 3001。它等 3001 能连上，才打印就绪和访问地址。<code>next dev</code> 在 3001 还没听上时就结束，退出码或信号写进错误，启动失败，已经打开的 3000 会关掉。终端里是这个退出码，不会显示已经就绪。你停下 CLI 时，对这个 pid 做 <code>treeKill</code>。<code>next dev</code> 再拉起来的编译进程一起停，端口不会留下。</p>
+        <pre class="tree">spawn("cmd.exe", ["/C", command])
+spawn("sh", ["-c", command])
+stdio: ["inherit", "pipe", "pipe"]
+exit 时用 code 或 signal
+treeKill(devProcess.pid)</pre>
+      </div>
+      <div class="bit">
+        <p class="k">3. 登录态写在本机配置目录，不写进项目</p>
+        <p>你在商店项目里执行 <code>vercel login</code>。CLI 向平台拿到访问令牌、刷新令牌和过期时间。下次执行 <code>vercel deploy</code> 时还要用这三样，所以要存下来。</p>
+        <p>坑是把它们写进商店目录，例如项目里的 <code>auth.json</code> 或 <code>.env</code>。仓库一推，拿到代码的人就有了你的令牌，可以部署这个商店、读取线上环境变量。CI 那台机器上没有你的登录文件，只读本机配置会报没登录。如果把 CI 的令牌写进本机 <code>auth.json</code>，你自己的登录会被换成 CI 的身份。</p>
+        <pre class="tree">token 写进商店仓库
+git push
+别人用这个令牌部署 shop.com</pre>
+        <p class="k">解决方案</p>
+        <p>CLI 把 <code>auth.json</code> 写在当前系统用户的配置目录 <code>com.vercel.cli</code> 里。macOS 是 <code>~/Library/Application Support/com.vercel.cli/auth.json</code>，Linux 是 <code>~/.local/share/com.vercel.cli/auth.json</code>，Windows 文档写的是 <code>%APPDATA%\Roaming\xdg.data\com.vercel.cli\auth.json</code>。旧目录 <code>~/.now</code> 仍能读。写入权限是 <code>0o600</code>，只有这个用户能读。文件里是 <code>token</code>、<code>refreshToken</code>、<code>expiresAt</code>。之后的部署从这里读令牌。项目里的 <code>.vercel</code> 只记这个目录连的是哪个 Vercel 项目，不放令牌。</p>
+        <p>CI 使用命令行 <code>--token</code> 或环境变量 <code>VERCEL_TOKEN</code>。CLI 先看这两个，有就用这份，并且 <code>skipWrite</code>，不写入 <code>auth.json</code>。读登录文件失败时，错误里只写配置路径和原因，不写令牌。</p>
+        <pre class="tree">本机 vercel login → 用户目录里的 auth.json
+vercel deploy 读这份令牌
+CI：VERCEL_TOKEN，skipWrite</pre>
+      </div>
+      <div class="bit">
+        <p class="k">4. 进度走标准输出，错误走标准错误</p>
+        <p>坑是构建失败的堆栈和上传进度写在同一条流里。管道把终端输出存成日志时，分不清哪一行是进度、哪一行是失败原因。</p>
+        <p class="k">解决方案</p>
+        <p>开发命令的正常输出写到标准输出，并且先把内部端口换成代理端口。标准错误原样转到 CLI 的标准错误。<code>output.error</code> 和 <code>prettyError</code> 走错误输出。命令找不到时写明是哪条命令没装好，而不是报成项目里缺了一个文件。</p>
+      </div>
+    </div>
+  </div>
 </div>
   </div>
 
@@ -935,15 +1324,140 @@ vercel deploy --prebuilt
     <h4>构建流水线、框架适配器与产物转换</h4>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 9</span><p>针对 Next.js、Nuxt、Astro 等不同框架的构建输出，Node 适配器如何解析各自的路由清单、静态目录与服务端入口，统一转换成平台标准的“静态资源 + 函数 + 路由表”？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 平台只读 .vercel/output</p>
+        <p>商店一次构建会留下框架自己的目录。Next 是 <code>.next</code>，Nuxt 是 <code>.output</code>，Astro 是 <code>dist</code>。页面、脚本、服务端入口各放各的。</p>
+        <p>坑是把这三个目录原样上传。平台按 <code>.vercel/output/static/about.html</code> 找关于页。Next 实际把文件放在 <code>.next/server/app/about.html</code>，对不上，<code>/about</code> 404。Astro 的 <code>dist/server/entry.mjs</code> 被当成静态文件发回浏览器，页面和 <code>/api/login</code> 都不会执行。</p>
+        <pre class="tree">平台去找：.vercel/output/static/about.html
+Next 实际在：.next/server/app/about.html
+/about 404</pre>
+        <p class="k">解决方案</p>
+        <p>构建结束后只上传 <code>.vercel/output</code>。里面固定三格：<code>static</code> 放已经生成的页面和脚本，<code>functions</code> 里每个服务端入口是一个 <code>.func</code> 目录，<code>config.json</code> 的 <code>routes</code> 写这个网址拿文件还是调函数。运行时只查这三格，不再认识 <code>.next</code>、<code>.output</code>、<code>dist</code>。</p>
+        <pre class="tree">.vercel/output/
+  static/about.html
+  functions/api.func/
+  config.json</pre>
+      </div>
+      <div class="bit">
+        <p class="k">2. 按清单分，不按扩展名分</p>
+        <p>坑是看见 <code>.html</code> 就放进 <code>static</code>，看见 <code>.js</code> 就包成函数。<code>/about</code> 在构建时已经生成好了，却每次访问都冷启动一次。真正的服务端入口 <code>/api/login</code> 被放进 <code>static</code>，浏览器下载到的是函数源码，登录不会执行。</p>
+        <pre class="tree">/about 已是 html，却包成函数
+/api/login 是服务端入口，却被当文件下载</pre>
+        <p class="k">解决方案</p>
+        <p>Next 先看 <code>.next/output/config.json</code>。新版本的 Next 自己已经写成 Build Output，适配器就用这份，再把 <code>public/</code> 里构建之后才出现的文件补进 <code>static</code>。没有这份时，读 <code>prerender-manifest.json</code> 和 <code>routes-manifest.json</code>。<code>staticRoutes</code> 里的 <code>/</code> 和 <code>/about</code> 进 <code>static</code>。带哈希的脚本进 <code>static/_next/static</code>。不在 <code>staticRoutes</code> 里的 <code>/api/login</code> 进函数。<code>routes-manifest.json</code> 里的跳转、重写、响应头写进 <code>config.json</code>。路由表里有 <code>handle: filesystem</code>，磁盘上有文件就直接返回。</p>
+        <p>Nuxt 由 Nitro 的 <code>vercel</code> 预设自己写成这三格。公开文件进 <code>static</code>。服务端入口进 <code>functions/__server.func</code>。<code>config.json</code> 把还要现算的路径指到这个函数。</p>
+        <p>Astro 在 <code>astro:build:done</code> 看每个页面。已经预渲染的页面和 <code>client/</code> 里的脚本复制到 <code>static</code>。还要服务端渲染的路由写进 <code>config.json</code>，指向函数。</p>
+        <pre class="tree">prerender 的 /about → static/about.html
+/api/login → functions 里的 .func
+config.json 先 filesystem，再函数</pre>
+      </div>
+      <div class="bit">
+        <p class="k">3. 服务端入口写成平台认识的 handler</p>
+        <p>坑是路由表直接指向框架自己的函数。Next 是 <code>getRequestHandler</code>，Nitro 是 <code>localCall</code>，Astro 是 <code>App.render</code>。平台不知道该调用哪一个，入参也不是同一套。</p>
+        <pre class="tree">config.json 指向 getRequestHandler
+平台没有这个入口
+/api/login 不会执行</pre>
+        <p class="k">解决方案</p>
+        <p>每个 <code>.func</code> 里放 <code>.vc-config.json</code>。平台只读这里的 <code>handler</code>，再由这个文件去调用框架。</p>
+        <p>Next 的 <code>handler</code> 是 <code>___next_launcher.cjs</code>。Nitro 的 <code>handler</code> 是 <code>index.mjs</code>，<code>launcherType</code> 是 <code>Nodejs</code>。Astro 把 <code>server/entry.mjs</code> 打进 <code>functions/_render.func</code>，<code>.vc-config.json</code> 里的 <code>handler</code> 用斜杠，<code>launcherType</code> 也是 <code>Nodejs</code>。Middleware 单独一个函数，<code>runtime</code> 是 <code>edge</code>，<code>entrypoint</code> 是 <code>middleware.mjs</code>。</p>
+        <pre class="tree">Next：handler = ___next_launcher.cjs
+Nitro：functions/__server.func/index.mjs
+Astro：functions/_render.func
+Middleware：runtime = edge</pre>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 10</span><p>当框架或用户代码依赖 Node 内置模块（如 fs、path、Buffer、AsyncLocalStorage）或 Node HTTP 对象时，适配器/运行时封装层如何做兼容转换，以及遇到不兼容 API 时如何在构建期或运行期给出明确报错？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. Node 函数用 Node 自己的模块</p>
+        <p>商店的登录接口跑在 Node 进程里。浏览器 POST 一份 JSON。平台先收到 HTTP，适配器把它装成 Node 的 <code>IncomingMessage</code> 和 <code>ServerResponse</code>，再调用登录函数。这层包装就是封装。</p>
+        <p><code>Buffer</code> 是 Node 里放字节的对象。字符串是文字，文件、网络正文、图片是字节。读文件、收 HTTP 正文，拿到的就是 <code>Buffer</code>。<code>toString()</code> 把字节变回文字，<code>toString("base64")</code> 把同一段字节变成 base64。</p>
+        <pre class="tree">Buffer.from("hi")
+→ 字节 68 69
+.toString() → "hi"
+登录正文的字节.toString() → {"email":"a@shop.com","password":"secret"}</pre>
+        <p><code>AsyncLocalStorage</code> 在 <code>node:async_hooks</code> 里。Node 一个进程同时处理很多请求，一个普通变量只有一份。它给每一次 <code>run()</code> 单独存一份数据，<code>await</code> 之后用 <code>getStore()</code> 还能读到这一次放进去的值。日志、查库不用每个函数都再传一遍邮箱。</p>
+        <p>坑是用户没有放进 <code>AsyncLocalStorage</code>，而是放进一个所有请求共用的变量。登录 A 先写上 <code>a@shop.com</code>，然后去查库。查库还没回来，登录 B 把这个变量改成 <code>b@shop.com</code>。A 的查库回来，读到的是 B，响应里写进了 B 的登录结果。</p>
+        <pre class="tree">登录 A 写入 a@shop.com，开始查库
+登录 B 把同一个变量改成 b@shop.com
+A 的查库回来，读到 b@shop.com
+A 的响应写成了 B 的账号</pre>
+        <p class="k">解决方案</p>
+        <p>用户放进 <code>AsyncLocalStorage</code>。A 的查库回来，读到的仍是 <code>a@shop.com</code>。<code>fs</code>、<code>path</code>、<code>Buffer</code> 用 Node 自己的实现，适配器不再写一套。<code>IncomingMessage</code> 上的正文按流交给函数，再把 <code>res</code> 的状态码、头和正文交回平台。</p>
+      </div>
+      <div class="bit">
+        <p class="k">2. 框架要 Web Request 时再做一对转换</p>
+        <p>Astro 的入口是 <code>App.render(request)</code>，要的是 Web <code>Request</code>。Node 进程里拿在手里的是 <code>IncomingMessage</code>。</p>
+        <p>坑是把 <code>IncomingMessage</code> 直接传给 <code>render</code>。它读不到 <code>request.url</code>，或者用函数进程自己的 <code>127.0.0.1</code> 去拼链接。邮件里的重置链接就变成了内网地址。</p>
+        <pre class="tree">App.render(IncomingMessage)
+request.url 读不到
+重置链接变成 http://127.0.0.1</pre>
+        <p class="k">解决方案</p>
+        <p>适配器把 <code>IncomingMessage</code> 转成 <code>Request</code>。完整 URL 用平台写下的 host，商店就是 <code>https://shop.com</code>。正文仍是同一条流，不先读完。返回的 <code>Response</code> 再写回 <code>ServerResponse</code>：状态码、头、正文。Edge 上的 Middleware 进来的本来就是 <code>Request</code>，直接交给框架，再把 <code>Response</code> 交回。这边不造 <code>IncomingMessage</code>。</p>
+      </div>
+      <div class="bit">
+        <p class="k">3. Edge 只放清单里有的，缺的在构建期指出文件</p>
+        <p>Edge 的清单里有 <code>async_hooks</code> 的 <code>AsyncLocalStorage</code>，有 <code>buffer</code> 的 <code>Buffer</code>，还有 <code>events</code>、<code>assert</code>、<code>util</code>，以及 Web 的 <code>Request</code> 和 <code>Response</code>。没有 <code>fs</code>、<code>path</code>、<code>net</code>、<code>child_process</code>，也没有 <code>IncomingMessage</code>。</p>
+        <p>坑是 Middleware 里 <code>import fs from "fs"</code>，想在请求时读商品文件。构建如果放行，线上没有文件系统。<code>/about</code> 在有人打开时才 500，日志里看不出是 <code>fs</code>。</p>
+        <pre class="tree">middleware.js 引用 fs
+部署已经成功
+打开 /about 才 500</pre>
+        <p class="k">解决方案</p>
+        <p>构建扫描 Edge 代码。引用了 <code>fs</code> 或 <code>path</code> 就构建失败，指出是哪个文件、哪个模块，这次不发布。<code>next dev</code> 在终端和页面上标出这个文件。静态分析没看见、请求时才加载到的，运行期抛出不支持该 Node API 的错误，错误里带模块名。需要读文件或用 <code>path</code> 的代码放到 Node 函数里再发布。从 Next.js 16.3 起，页面和路由上的 <code>runtime = "edge"</code> 不再使用，这些路由跑在 Node 上。Edge 还用于请求进来后的 Middleware。</p>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 11</span><p>在 Node 编排层执行依赖安装（npm/pnpm/yarn Lockfile 识别）、构建脚本、产物校验与打包时，如何利用构建缓存加速、捕获子进程 stderr/stdout 异常，并在构建超时或失败时安全清理临时目录？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <p>Node 编排层是平台用 Node 写的构建调度程序。它自己不编译商店页面，只按顺序拉起 <code>pnpm install</code> 和 <code>next build</code> 这些子进程，并处理缓存、日志、超时和失败后的目录。</p>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 用锁文件决定安装命令</p>
+        <p><code>package.json</code> 里写的是依赖名字和版本范围，例如 <code>react: ^18.2.0</code>。锁文件记下这次真正装上的精确版本，包括间接依赖。npm 写出 <code>package-lock.json</code>，pnpm 写出 <code>pnpm-lock.yaml</code>，Yarn 写出 <code>yarn.lock</code>。</p>
+        <p>商店项目里有三份文件。本机用 pnpm，图片接口依赖 <code>sharp</code>，已经按 <code>pnpm-lock.yaml</code> 测过。</p>
+        <pre class="tree">package.json
+  react: ^18.2.0
+  sharp: ^0.33.0
+pnpm-lock.yaml
+  react 18.2.0
+  sharp 0.33.5
+yarn.lock
+  react 18.3.1
+  没有 sharp</pre>
+        <p>坑是 Vercel 看见 <code>yarn.lock</code> 就执行 <code>yarn install</code>，不会打开 <code>pnpm-lock.yaml</code>。构建环境里 <code>CI</code> 为真，Yarn 发现 <code>package.json</code> 要 <code>sharp</code>、自己的锁文件里没有，就拒绝改写 <code>yarn.lock</code>，安装以非 0 退出。部署失败。<code>sharp 0.33.5</code> 只写在 pnpm 那份锁文件里，这次没有被装上。一份锁文件都没有时，构建机执行 <code>npm install</code>，当天在 <code>^18.2.0</code> 里重新挑一个版本，和本机已经装好的又不同。</p>
+        <p class="k">解决方案</p>
+        <p>删掉旧的 <code>yarn.lock</code>，仓库里只留 <code>pnpm-lock.yaml</code>。Vercel 就执行 <code>pnpm install</code>，装上 <code>sharp 0.33.5</code> 和 <code>react 18.2.0</code>，和本机测过的同一套。只留 <code>yarn.lock</code> 就 <code>yarn install</code>，只留 <code>package-lock.json</code> 就 <code>npm install</code>。一次构建只能执行一条安装命令，所以多份锁文件同时存在时要有一个固定胜出者：yarn 先于 pnpm，pnpm 先于 npm。这是检测代码里的顺序，不是某份锁文件更准确。没有锁文件才用 npm，因为构建机上的 Node 自带 npm。</p>
+        <p>Corepack 是 Node 自带的一个工具，用来按指定版本启动 pnpm 或 Yarn，不用在机器上另装一份。<code>package.json</code> 里写 <code>"packageManager": "pnpm@9.15.0"</code>，构建机启用 Corepack 后就用 pnpm 9.15.0 执行安装，不再单靠锁文件去猜 pnpm 9 还是 10。没启用 Corepack 时，pnpm 的大版本看 <code>pnpm-lock.yaml</code> 里的 <code>lockfileVersion</code>，npm 的版本跟着这次构建的 Node。</p>
+      </div>
+      <div class="bit">
+        <p class="k">2. 安装前恢复缓存，成功后才写回</p>
+        <p>坑是失败的那次构建把装了一半的 <code>node_modules</code> 写进缓存，下次恢复到这份坏缓存，安装一直失败。或者把 <code>.vercel/output</code> 也缓存了，下次还没构建就把上次的商店产物当成已经打好的包。</p>
+        <pre class="tree">构建失败，坏的 node_modules 进入缓存
+下次构建先恢复这份缓存
+安装继续失败</pre>
+        <p class="k">解决方案</p>
+        <p>每次构建在安装命令之前恢复上一份成功构建的缓存。缓存键包含团队、项目、框架、根目录、Node 版本、包管理器、Git 分支。新分支第一次没有自己的缓存时，用最近一次生产构建的缓存，然后再为这个分支单独保存。锁文件没变时，依赖安装可以在几秒内结束。</p>
+        <p>成功后保存 <code>node_modules</code>、<code>.yarn/cache</code>、框架缓存（Next 是 <code>.next/cache</code>）和 <code>.vercel/cache</code>。pnpm 在 <code>.vercel/cache/pnpm</code> 里只保留 <code>lockfile-verified.jsonl</code>。<code>.vercel/output</code> 不进缓存。失败或超时不改已有缓存。缓存最大 5 GB，保留一个月。构建步骤最长 45 分钟，Hobby、Pro、Enterprise 一样。到点就中断，这次部署失败。</p>
+      </div>
+      <div class="bit">
+        <p class="k">3. 子进程的两路输出都留下，失败就不发布</p>
+        <p>坑是 <code>next build</code> 把缺模块写在标准错误里，日志只收了标准输出。看板上只有命令退出了，看不到缺的是哪个包。或者命令被超时打断后，装了一半的目录还留着，下一次构建接着用。退出码是 0、却没有写出 <code>config.json</code> 时，空产物也会被当成一次成功部署。</p>
+        <pre class="tree">stderr：Cannot find module 'sharp'
+日志里只有 Command exited with 1
+看不出缺的是 sharp</pre>
+        <p class="k">解决方案</p>
+        <p>安装和构建都是子进程。标准输出和标准错误都进这次构建日志。退出码不是 0，或者进程是被信号结束的，就记成 <code>BUILD_UTILS_SPAWN_</code> 加上这个码或信号，部署失败。本机 <code>vercel build</code> 开始前先删掉上一次的 <code>.vercel/output</code>。失败时把错误写进 <code>builds.json</code>，进程以 1 退出，这份产物不上传。云端这次构建用的是临时机器，失败或 45 分钟超时后整台丢掉。上一份成功构建的缓存还在，下次从那份恢复。</p>
+      </div>
+    </div>
+  </div>
 </div>
   </div>
 
@@ -951,15 +1465,110 @@ vercel deploy --prebuilt
     <h4>服务稳定性、配置管理与工程治理</h4>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 12</span><p>Preview 与 Production 环境的环境变量如何在构建期和运行期做隔离与注入？敏感 Key 在日志打印、错误堆栈或调试接口中如何做脱敏，防止泄露？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 同一个名字，预览和生产各存一份</p>
+        <p><code>DATABASE_URL</code> 在项目设置里存两份。Preview 指向预览库，Production 指向线上商店库。功能分支上的登录如果连到线上库，测试账号会写进真实订单库。</p>
+        <pre class="tree">功能分支拿到 Production 的 DATABASE_URL
+登录写入测试账号
+线上库里出现这个测试账号</pre>
+        <p class="k">解决方案</p>
+        <p>推到非生产分支，或执行 <code>vercel</code>，这次部署只注入 Preview 那一份。推到生产分支，或执行 <code>vercel --prod</code>，只注入 Production 那一份。构建开始前放进构建进程，函数实例启动时再放进 <code>process.env</code>。系统变量 <code>VERCEL_ENV</code> 分别是 <code>preview</code> 和 <code>production</code>。某一条分支可以单独覆盖 Preview 的值。已经跑着的部署保留它当时拿到的值，改控制台要重新部署才生效。把预览部署直接提升成生产，不会换成 Production 那一份。</p>
+      </div>
+      <div class="bit">
+        <p class="k">2. 进浏览器的在构建期写死，库密码留在函数里</p>
+        <p>坑是把库密码写成 <code>NEXT_PUBLIC_DATABASE_URL</code>。构建时这串密码被写进发给浏览器的 JS，预览站和生产站的用户都能在源码里看到线上库。</p>
+        <pre class="tree">const url = "postgres://prod-shop:..."
+浏览器下载到这个文件</pre>
+        <p class="k">解决方案</p>
+        <p><code>NEXT_PUBLIC_API_URL</code> 只放可以公开的接口地址。预览构建写进 <code>https://preview-api.shop.com</code>，生产构建写进 <code>https://api.shop.com</code>。写完之后源码里的变量名没有了。<code>DATABASE_URL</code> 不加这个前缀，不进 JS。查库的函数在服务端读 <code>process.env.DATABASE_URL</code>。调试接口不返回整个 <code>process.env</code>。</p>
+      </div>
+      <div class="bit">
+        <p class="k">3. 密钥标成 Secret，日志里不打原值</p>
+        <p>坑是登录失败时执行 <code>console.log(process.env.DATABASE_URL)</code>，或者把连接串拼进 <code>Error</code> 的消息。构建日志、函数日志和错误堆栈里出现完整密码。再做一个 <code>/api/debug</code> 把 <code>process.env</code> 返回给浏览器，打开这个地址的人就拿到线上库。</p>
+        <pre class="tree">构建日志：postgres://prod-shop:secret@...
+/api/debug 返回整份 process.env</pre>
+        <p class="k">解决方案</p>
+        <p><code>DATABASE_URL</code> 存成 Secret。保存后控制台不能再读出原文。构建日志里，长度达到 32 的 Secret 原值会换成 <code>[REDACTED]</code>。<code>VERCEL_AUTOMATION_BYPASS_SECRET</code> 和 <code>VERCEL_OIDC_TOKEN</code> 无论长短都会被换掉。业务日志只写变量名和失败原因，不写连接串。堆栈和调试接口同样不带这串值。团队可以要求 Production 的 Secret 必须和 Preview 用不同的值。</p>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 13</span><p>在 Node.js 应用中，uncaughtException、unhandledRejection 以及异步请求中的异常如何捕获与上报？收到 SIGTERM / SIGINT 时，如何停止接收新请求、等待进行中的请求或流收尾后再退出？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 一次请求的异常只结束这一次</p>
+        <p>登录 A 和登录 B 在同一个 Node 进程里。A 查库失败，异常没有人接住。</p>
+        <p>坑是进程立刻 <code>process.exit(1)</code>。A 自己本来就该失败，B 的响应也被掐断。看板上只看到进程退出码是 1，看不出是哪一次登录。</p>
+        <pre class="tree">登录 A 查库抛错
+进程 exit 1
+登录 B 的响应被掐断</pre>
+        <p class="k">解决方案</p>
+        <p>登录函数里 <code>await</code> 到的错误用 <code>try/catch</code> 接住，给 A 返回 500，日志写路径和原因，不写 <code>DATABASE_URL</code>。B 继续查自己的库。Promise 没有 <code>catch</code> 会变成 <code>unhandledRejection</code>。同步代码冒出进程的是 <code>uncaughtException</code>。Fluid 遇到这两种时先把错误写进这次部署的函数日志，等已经在处理的请求结束，再退出进程。新请求交给别的实例。</p>
+      </div>
+      <div class="bit">
+        <p class="k">2. SIGTERM 用来收尾，SIGINT 是本机停下</p>
+        <p>一位顾客点了登录，函数已经把查询发给数据库，正停在等结果。数据库没有故障，结果可能马上就回来。这个进程上没有新的顾客再进来，平台要关掉它，免得空机器继续占着。</p>
+        <p><code>SIGTERM</code> 是操作系统发给这个进程的信号，名字的意思是请它自己退出。进程可以用代码接住这个信号，先做完收尾。不退出的话，过了时限会被直接杀掉。</p>
+        <p>坑是平台先发 <code>SIGTERM</code>，从这一刻起给普通函数 500 毫秒。这 500 毫秒和这次登录一共要花多久无关。登录用了 1000 毫秒，只要平台没有要关掉进程，就不会发这个信号。代码却马上 <code>process.exit</code>，或者完全不处理。查库进行到一半被掐死，浏览器拿到断开的响应。数据库那边的连接还挂着，要等它自己超时才释放。</p>
+        <pre class="tree">顾客登录，正在查库
+平台发送 SIGTERM
+进程立刻被掐死
+浏览器响应断开，数据库连接不关</pre>
+        <p class="k">解决方案</p>
+        <p>收到 <code>SIGTERM</code> 时，平台已经不再把新请求送进来。这 500 毫秒用来把已经开始的响应或流写完并结束，关掉数据库连接，刷出日志，不开始新的查库。容器镜像有 30 秒。</p>
+        <p>本机是你在终端按 Ctrl+C，操作系统先发 <code>SIGINT</code>。Node 可以用 <code>process.on("SIGINT")</code> 接住，先关掉数据库连接再退出。没有接住时，进程会直接停。坑是只停掉 <code>vercel dev</code>，它拉起的 <code>next dev</code> 还占着端口，下次再启动就报端口被占用。CLI 对这个进程做 <code>treeKill</code>，子进程一起停。</p>
+      </div>
+    </div>
+  </div>
 </div>
     <div class="qa">
   <div class="card card-q"><span class="tag">后端 14</span><p>在网关/函数调用/构建任务链路中，如何透传 Request ID / Trace ID，输出结构化 JSON 日志，并将构建失败、路由不匹配、函数报错等关键事件转化为可检索的监控指标与告警？</p></div>
-  <div class="card card-a"><span class="tag">答案</span><p class="empty">待写</p></div>
+  <div class="card card-a"><span class="tag">答案</span>
+    <div class="bits">
+      <div class="bit">
+        <p class="k">1. 一次点击一个 Trace ID</p>
+        <p>顾客 a@shop.com 点了一次登录。这一下经过三处，三处都写日志：网关收到 <code>POST /api/login</code>，登录函数查库，登录函数再问库存服务这个购物车还在不在。</p>
+        <p>坑是只拿登录这次 HTTP 的 <code>requestId</code> 去搜。登录函数自己的「查库失败」能对上。库存服务是登录函数又发出的另一次 HTTP，编号不同，那一行「购物车服务超时」搜不出来。</p>
+        <pre class="tree">这一下点击  traceId = T1
+  网关、登录函数   requestId = R1
+  再问库存服务     requestId = R2
+只搜 R1：看得到查库失败，看不到购物车服务超时</pre>
+        <p class="k">解决方案</p>
+        <p>Trace ID 标记页面上这一下动作，以及它走过的整段路，所以网关、登录、问库存都是 T1。Request ID 是这段路上某一次 HTTP 自己的编号，登录是 R1，接着问库存是 R2。日志字段 <code>path</code> 写的是 URL，例如 <code>/api/login</code>，和这条路各记各的。</p>
+        <p>问库存这一步看起来两个编号绑在一起：发出去的动作是 S2，库存服务收到的那一次 HTTP 是 R2。查数据库这一步把它们分开。浏览器只发了一次 <code>POST /api/login</code>，Request ID 仍是 R1。这一次请求里面先查库，花了 800ms，这一步是 S1，没有新的 HTTP，也就没有新的 Request ID。接着才把问库存的请求发出去，那一步是 S2。</p>
+        <pre class="tree">traceId = T1  点了一次登录
+  requestId = R1  只有这一次 POST /api/login
+    spanId = S1  查数据库，800ms，没有新请求
+    spanId = S2  把问库存的请求发出去
+  requestId = R2  库存服务收到的另一次 HTTP
+    spanId = S3  查购物车，超时</pre>
+        <p>T1、R1、S1 是讲解用的短编号。平台日志里的 traceId 像 <code>1b02cd14bb8642fd092bc23f54c7ffcd</code>，requestId 像 <code>643af4e3-975a-4cc7-9e7a-1eda11539d90</code>，spanId 像 <code>f24e8631bd11faa7</code>。</p>
+        <p>平台写运行日志时已经填上 <code>requestId</code>、<code>traceId</code>、<code>spanId</code>。登录函数再请求库存时带上 T1，库存服务照 T1 写日志，查购物车这一步用 S3。请求头 <code>x-vercel-id</code> 记的是经过的地区，例如 <code>sfo1::abc</code>，也用来避免请求绕回去。构建没有这次点击，同一次构建用 <code>buildId</code> 和 <code>deploymentId</code> 归在一起。</p>
+      </div>
+      <div class="bit">
+        <p class="k">2. 一行 JSON，不打连接串</p>
+        <p>坑是日志写成一整句人话，或者把 <code>DATABASE_URL</code> 打进去。管道按字段检索时拆不开路径、状态码和原因，连接串出现在日志里。</p>
+        <pre class="tree">login failed for a@shop.com postgres://prod-shop:secret@...</pre>
+        <p class="k">解决方案</p>
+        <p>函数用 <code>console.error</code> 打一行 JSON。运行日志按这次调用收在一起，Log Drain 再给每条补上 <code>requestId</code>、<code>path</code>、<code>statusCode</code>、<code>source</code>、<code>level</code>。连接串不进这行。单行最长 256 KB，一次请求最多 256 行。</p>
+        <pre class="tree">{"level":"error","path":"/api/login","traceId":"T1","requestId":"R1","vercelId":"sfo1::abc","msg":"login failed"}</pre>
+      </div>
+      <div class="bit">
+        <p class="k">3. 三类失败分开检索</p>
+        <p>坑是构建失败、页面 404、登录 500 都只显示成 error。告警响了，不知道该去看构建机、路由，还是登录函数。</p>
+        <pre class="tree">告警：error
+看不出是 yarn install 失败
+还是 /old 404
+还是 /api/login 500</pre>
+        <p class="k">解决方案</p>
+        <p>构建失败的 <code>source</code> 是 <code>build</code>，带 <code>buildId</code>，标准错误在 <code>message</code> 里。这次部署不发布。路由没有文件也没有函数时，请求的 <code>statusCode</code> 是 404，<code>path</code> 是 <code>/old</code>，登录函数没有执行。登录函数自己抛错时，<code>path</code> 是 <code>/api/login</code>，<code>statusCode</code> 是 500。进程直接崩掉、没有响应时，<code>statusCode</code> 是 -1。告警按这三类分开：<code>source:build</code> 且 <code>level:error</code>，<code>status:404</code>，<code>path:/api/login</code> 且 <code>status:500</code>。</p>
+      </div>
+    </div>
+  </div>
 </div>
   </div>
 </section>

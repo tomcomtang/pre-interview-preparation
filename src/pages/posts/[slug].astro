@@ -81,6 +81,144 @@ const { Content } = await render(post);
         <section>
           <Content />
         </section>
+        <script>
+          const section = document.querySelector("article section");
+          const devHeading = section?.querySelector("h4#dev");
+          if (section && devHeading && !section.querySelector("#jump")) {
+            const commandHeadings = [...section.querySelectorAll("h4")].filter((heading) => heading.id);
+            const steps = [...section.querySelectorAll("h6")].filter((heading) =>
+              /^\d+/.test(heading.textContent.trim()),
+            );
+
+            const nav = document.createElement("nav");
+            nav.id = "jump";
+            nav.className = "jump";
+            nav.setAttribute("aria-label", "快速跳转");
+
+            const chips = new Map();
+
+            function addRow(label, items, nameOf, chipClass, wrap) {
+              const row = document.createElement("div");
+              row.className = wrap ? "jump-row wrap" : "jump-row";
+              const caption = document.createElement("span");
+              caption.className = "jump-label";
+              caption.textContent = label;
+              row.append(caption);
+              for (const heading of items) {
+                const link = document.createElement("a");
+                link.className = chipClass ? "jump-chip " + chipClass : "jump-chip";
+                link.href = "#" + heading.id;
+                link.dataset.target = heading.id;
+                const full = heading.textContent.trim();
+                link.textContent = nameOf(full);
+                if (nameOf(full) !== full) link.title = full;
+                row.append(link);
+                chips.set(heading.id, link);
+              }
+              nav.append(row);
+            }
+
+            const modules = [...section.querySelectorAll(":scope > h2")].slice(1).filter((heading) => heading.id);
+            const perfHeading = modules.find((heading) => heading.textContent.includes("性能优化"));
+            const perfTopics = perfHeading
+              ? [...section.querySelectorAll(":scope > h3")].filter(
+                  (heading) => heading.id && (perfHeading.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING),
+                )
+              : [];
+            const commands = perfHeading
+              ? commandHeadings.filter((heading) => heading.compareDocumentPosition(perfHeading) & Node.DOCUMENT_POSITION_FOLLOWING)
+              : commandHeadings;
+            const perfItems = perfHeading
+              ? commandHeadings.filter(
+                  (heading) =>
+                    /^\d+\.\d+/.test(heading.textContent.trim()) &&
+                    (perfHeading.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING),
+                )
+              : [];
+            if (modules.length) addRow("模块", modules, (text) => text.replace(/^\d+\.\s*/, ""), "module");
+            if (perfTopics.length) {
+              addRow(
+                "性能",
+                perfTopics,
+                (text) => text.replace(/^[一二三四五六七八九十]+、\s*/, "").replace(/（[^）]*）/g, "").trim(),
+                "module",
+              );
+            }
+            if (perfItems.length) addRow("优化", perfItems, (text) => text.match(/^(\d+\.\d+)/)[1], "", true);
+            addRow("命令", commands, (text) => text);
+            if (steps.length) addRow("dev 步骤", steps, (text) => text.match(/^(\d+)/)[1], "", true);
+
+            const firstHeading = section.querySelector("h2");
+            section.insertBefore(nav, firstHeading);
+
+            function topicFor(item) {
+              let parent = null;
+              for (const topic of perfTopics) {
+                if (topic.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING) parent = topic;
+              }
+              return parent;
+            }
+
+            function mark(id) {
+              for (const link of chips.values()) link.classList.remove("is-on");
+              if (steps.some((heading) => heading.id === id)) chips.get("dev")?.classList.add("is-on");
+              const item = perfItems.find((heading) => heading.id === id);
+              if (item) {
+                const topic = topicFor(item);
+                if (topic) chips.get(topic.id)?.classList.add("is-on");
+                if (perfHeading) chips.get(perfHeading.id)?.classList.add("is-on");
+              } else if (perfHeading && perfTopics.some((heading) => heading.id === id)) {
+                chips.get(perfHeading.id)?.classList.add("is-on");
+              }
+              const chip = chips.get(id);
+              if (!chip) return;
+              chip.classList.add("is-on");
+              chip.scrollIntoView({ inline: "nearest", block: "nearest" });
+            }
+
+            nav.addEventListener("click", (event) => {
+              const link = event.target.closest("a[data-target]");
+              if (link) mark(link.dataset.target);
+            });
+
+            const seen = new Set();
+            const watched = [...modules, ...perfTopics, ...perfItems, ...commands, ...steps];
+            let observer;
+            let jumpOffset = 0;
+
+            function syncJump() {
+              const offset = Math.ceil(nav.getBoundingClientRect().height) + 12;
+              if (offset === jumpOffset && observer) return;
+              jumpOffset = offset;
+              section.style.setProperty("--jump-offset", offset + "px");
+              observer?.disconnect();
+              observer = new IntersectionObserver(
+                (entries) => {
+                  for (const entry of entries) {
+                    if (entry.isIntersecting) seen.add(entry.target);
+                    else seen.delete(entry.target);
+                  }
+                  const current = [...seen].sort(
+                    (a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top,
+                  )[0];
+                  if (current) mark(current.id);
+                },
+                { rootMargin: `-${Math.max(offset - 8, 0)}px 0px -55% 0px`, threshold: 0 },
+              );
+              for (const heading of watched) observer.observe(heading);
+            }
+
+            syncJump();
+            new ResizeObserver(() => syncJump()).observe(nav);
+
+            if (location.hash) {
+              const id = decodeURIComponent(location.hash.slice(1));
+              const target = document.getElementById(id);
+              if (target) target.scrollIntoView();
+              if (chips.has(id)) mark(id);
+            }
+          }
+        </script>
       </article>
     </main>
   </body>

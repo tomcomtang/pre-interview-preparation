@@ -40,6 +40,11 @@ const getSectionPosts = (sectionKey: SectionKey) =>
       );
     });
   });
+
+const listedIds = new Set(
+  sections.flatMap((section) => getSectionPosts(section.key).map((post) => post.id)),
+);
+const unlisted = sorted.filter((post) => !listedIds.has(post.id));
 ---
 
 <html lang="en">
@@ -89,6 +94,9 @@ const getSectionPosts = (sectionKey: SectionKey) =>
                             {post.data.date}
                           </time>
                         </div>
+                        <p style="margin: 4px 0 0; color: #888; font-size: 12px;">
+                          {post.id}.md
+                        </p>
                         {post.data.description ? (
                           <p style="margin: 8px 0 0; color: #555;">
                             {post.data.description}
@@ -102,6 +110,41 @@ const getSectionPosts = (sectionKey: SectionKey) =>
             </section>
           );
         })
+      }
+
+      {
+        unlisted.length ? (
+          <section style="margin-top: 28px;">
+            <h2 style="margin: 0 0 10px; font-size: 20px;">6、其它</h2>
+            <ul style="list-style: none; padding: 0; margin: 0;">
+              {unlisted.map((post) => (
+                <li style="padding: 12px 0; border-bottom: 1px solid #eee;">
+                  <a
+                    href={`/posts/${post.id}`}
+                    style="text-decoration: none; color: inherit;"
+                  >
+                    <div style="display: flex; justify-content: space-between; gap: 12px; align-items: baseline;">
+                      <h3 style="margin: 0; font-size: 17px;">
+                        {post.data.title}
+                      </h3>
+                      <time style="color: #666; font-size: 13px;">
+                        {post.data.date}
+                      </time>
+                    </div>
+                    <p style="margin: 4px 0 0; color: #888; font-size: 12px;">
+                      {post.id}.md
+                    </p>
+                    {post.data.description ? (
+                      <p style="margin: 8px 0 0; color: #555;">
+                        {post.data.description}
+                      </p>
+                    ) : null}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null
       }
     </main>
   </body>
